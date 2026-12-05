@@ -36,7 +36,7 @@ func connectionAtEOF(t *testing.T, frames string, handler MethodHandler, logs io
 	r, w := io.Pipe()
 	p := &eofPeer{output: w, frames: frames}
 	c := NewConnection(handler, p, r)
-	c.SetLogger(slog.New(slog.NewJSONHandler(logs, nil)))
+	c.SetLogger(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelError})))
 	p.done = c.Done()
 	t.Cleanup(func() { r.Close(); w.Close() })
 	return c
@@ -119,6 +119,16 @@ func TestEOFWithoutCompleteReply(t *testing.T) {
 		var re *RequestError
 		if !errors.As(err, &re) || re.Code != -32603 {
 			t.Fatalf("expected disconnect for %q, got %v", frames, err)
+		}
+		if frames == "" {
+			if logs.Len() > 0 {
+				t.Fatal(logs.String())
+			}
+		} else {
+			var diagnostic struct{ Raw string }
+			if err := json.Unmarshal(logs.Bytes(), &diagnostic); err != nil || diagnostic.Raw != frames {
+				t.Fatalf("missing malformed-frame diagnostic for %q: %s", frames, &logs)
+			}
 		}
 	}
 }

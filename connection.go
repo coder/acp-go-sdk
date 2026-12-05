@@ -1138,24 +1138,31 @@ func (c *Connection) sendCancelRequest(idKey string) {
 }
 
 func (c *Connection) waitForResponse(ctx context.Context, pr *pendingResponse, idKey string) (responseEnvelope, error) {
-	peerDisconnectedErr := NewInternalError(map[string]any{"error": "peer disconnected before response"})
-
+	atDisconnect := func() (responseEnvelope, error) {
+		// The reader delivers every complete response before it signals disconnect.
+		select {
+		case resp := <-pr.ch:
+			return resp, nil
+		default:
+			c.cleanupPending(idKey)
+			return responseEnvelope{}, NewInternalError(map[string]any{"error": "peer disconnected before response"})
+		}
+	}
 	select {
 	case resp := <-pr.ch:
 		return resp, nil
+	case <-c.Done():
+		return atDisconnect()
 	case <-ctx.Done():
 		// If the connection dropped at the same time, prefer reporting peer disconnect
 		// and avoid queueing a best-effort cancel notification to a dead peer.
 		select {
 		case <-c.Done():
-			c.cleanupPending(idKey)
-			return responseEnvelope{}, peerDisconnectedErr
+			return atDisconnect()
 		default:
 		}
-
 		c.sendCancelRequest(idKey)
 		c.cleanupPending(idKey)
-
 		cause := context.Cause(ctx)
 		if cause == nil {
 			cause = ctx.Err()
@@ -1164,9 +1171,6 @@ func (c *Connection) waitForResponse(ctx context.Context, pr *pendingResponse, i
 			return responseEnvelope{}, toReqErr(cause)
 		}
 		return responseEnvelope{}, NewInternalError(map[string]any{"error": "request context ended without cause"})
-	case <-c.Done():
-		c.cleanupPending(idKey)
-		return responseEnvelope{}, peerDisconnectedErr
 	}
 }
 
@@ -1212,6 +1216,12 @@ func (c *Connection) waitNotifications(ctx context.Context, target uint64, stopA
 	}
 
 	peerDisconnectedErr := NewInternalError(map[string]any{"error": "peer disconnected while waiting for pre-response notifications"})
+	// A received response keeps its watermark until the shutdown drain ends.
+	// An inbound request, in contrast, loses its peer immediately at disconnect.
+	disconnected := c.inboundCtx.Done()
+	if stopAtPeerWait {
+		disconnected = c.Done()
+	}
 	stopWake := make(chan struct{})
 	defer close(stopWake)
 
@@ -1230,6 +1240,7 @@ func (c *Connection) waitNotifications(ctx context.Context, target uint64, stopA
 	go func() {
 		select {
 		case <-ctx.Done():
+		case <-disconnected:
 		case <-stopWake:
 			return
 		}
@@ -1244,14 +1255,14 @@ func (c *Connection) waitNotifications(ctx context.Context, target uint64, stopA
 		}
 
 		select {
-		case <-c.Done():
+		case <-disconnected:
 			return peerDisconnectedErr
 		default:
 		}
 		select {
 		case <-ctx.Done():
 			select {
-			case <-c.Done():
+			case <-disconnected:
 				return peerDisconnectedErr
 			default:
 			}

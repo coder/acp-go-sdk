@@ -95,7 +95,7 @@ const STEPS = {
   BarrierChecksCtxOrWaits: "the request sleeps or gives up",
   BarrierRelocks: "the request wakes up",
   AppCancelsCtx: "the app cancels the request",
-  CtxWakerFires: "the ctx cancel wakes sleepers",
+  CtxWakerFires: "the caller cancellation or disconnect wakes sleepers",
   CtxWakerStops: null,
   ConnWatcherFires: "the disconnect wakes sleepers",
   DrainWakerFires: "the drain timeout wakes sleepers",

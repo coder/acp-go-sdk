@@ -33,7 +33,7 @@ CONSTANTS
     DrainBeforeInboundCancel, \* shutdownReceive drains before inboundCancel
     DrainTimerWaker,          \* waitForNotificationDrain starts the timeout broadcaster
     RollsBackOnOverflow,      \* receive decrements lastEnqueuedNotificationSeq on overflow
-    WaitChecksDisconnect,     \* the waitNotifications loop checks c.Done() first
+    WaitChecksDisconnect,     \* the waitNotifications loop checks its disconnect signal first
     DrainChecksTimeout,       \* the waitForNotificationDrain loop checks ctx.Err()
     HandlerCtxCapsWait,       \* waitNotifications caps the target for a running handler's ctx
     InboundWaits,             \* an inbound request goroutine calls waitInboundBarrier(reqCtx, watermark)
@@ -115,6 +115,8 @@ InReqOf(r) == IF r = InCall THEN CHOOSE q \in InReqs : TRUE ELSE r
 CtxDone(r) == IF r = Nested THEN inboundDone
               ELSE IF r \in InReqs \cup InCalls THEN ctxCanceled[InReqOf(r)] \/ connDone
               ELSE ctxCanceled[r]
+
+BarrierDone(r) == IF r \in InReqs \cup InCalls THEN connDone ELSE inboundDone
 
 \* notifyCond.Broadcast(): every waiter wakes and must take notifyMu again.
 Broadcast ==
@@ -441,7 +443,7 @@ EndsPeerWait ==
 
 \* waitForResponse: case resp := <-pr.ch
 GetsResponse(r) ==
-    /\ callerPc[r] = "waitResp" /\ ch[r] # Empty
+    /\ (callerPc[r] = "waitResp" \/ (callerPc[r] = "ctxBranch" /\ connDone)) /\ ch[r] # Empty
     /\ resp' = [resp EXCEPT ![r] = ch[r]]
     /\ ch' = [ch EXCEPT ![r] = Empty]
     /\ SetPc(r, IF r = Nested THEN "endPeerOk" ELSE "barrier")
@@ -457,13 +459,14 @@ SeesCtxDone(r) ==
 
 CtxBranchChecksDone(r) ==
     /\ callerPc[r] = "ctxBranch"
+    /\ connDone => ch[r] = Empty
     /\ SetPc(r, IF connDone THEN "cleanupDisc" ELSE "cleanupCancel")
     /\ CallerVars(r)
     /\ UNCHANGED <<sentReq, pending, lock, waitSet, ch, resp, waker, result>>
 
 \* waitForResponse: case <-c.Done()
 SeesDisconnect(r) ==
-    /\ callerPc[r] = "waitResp" /\ connDone
+    /\ callerPc[r] = "waitResp" /\ connDone /\ ch[r] = Empty
     /\ SetPc(r, "cleanupDisc")
     /\ CallerVars(r)
     /\ UNCHANGED <<sentReq, pending, lock, waitSet, ch, resp, waker, result>>
@@ -530,10 +533,10 @@ BarrierLoop(r) ==
     /\ CallerCore(r)
     /\ UNCHANGED <<sentReq, pending, waitSet, ch, resp, waker>>
 
-\* select { case <-c.Done(): return peerDisconnectedErr; default: }
+\* Check the disconnect signal selected for this barrier.
 BarrierChecksDone(r) ==
     /\ callerPc[r] = "checkDone"
-    /\ IF connDone
+    /\ IF BarrierDone(r)
        THEN /\ lock' = None /\ SetResult(r, "disconnected") /\ SetPc(r, "done")
        ELSE /\ SetPc(r, "checkCtx") /\ UNCHANGED <<lock, result>>
     /\ CallerVars(r)
@@ -545,7 +548,7 @@ BarrierChecksCtxOrWaits(r) ==
     /\ callerPc[r] = "checkCtx"
     /\ lock' = None
     /\ IF CtxDone(r)
-       THEN /\ SetResult(r, IF connDone THEN "disconnected" ELSE "cancelled")
+       THEN /\ SetResult(r, IF BarrierDone(r) THEN "disconnected" ELSE "cancelled")
             /\ SetPc(r, "done") /\ UNCHANGED waitSet
        ELSE /\ waitSet' = waitSet \cup {r} /\ SetPc(r, "waiting")
             /\ UNCHANGED result
@@ -579,10 +582,9 @@ BroadcasterVars ==
                 final, connDone, inboundDone, lock, workerPc, cur, pending, ch, resp,
                 ctxCanceled, timerFired, historyVars, inVars>>
 
-\* waitNotifications's goroutine: case <-ctx.Done(), then Broadcast
-\* under notifyMu.
+\* waitNotifications broadcasts under notifyMu on either disconnect or caller cancellation.
 CtxWakerFires(r) ==
-    /\ waker[r] = "armed" /\ CtxDone(r) /\ lock = None
+    /\ waker[r] = "armed" /\ (CtxDone(r) \/ BarrierDone(r)) /\ lock = None
     /\ Broadcast
     /\ waker' = [waker EXCEPT ![r] = "off"]
     /\ UNCHANGED <<connWatcher, drainWaker>>
@@ -921,6 +923,9 @@ BarrierHolds ==
 InboundCtxOutlivesDrain ==
     inboundDone => (finalIds \subseteq HandledSet \/ timerFired)
 
+ReceivedReplySurvivesEOF ==
+    \A r \in AppCallers : respRead[r] /\ ~ctxCanceled[r] /\ ~timerFired => result[r] # "disconnected"
+
 Started(r)  == callerPc[r] # "idle"
 Returned(r) == callerPc[r] = "done"
 
@@ -933,8 +938,10 @@ ResponseReturnsCaller == \A r \in Reqs : [](respRead[r] => <>Returned(r))
 CancelReturnsCaller == \A r \in Reqs : [](Started(r) /\ CtxDone(r) => <>Returned(r))
 
 \* A disconnect makes the caller return, also while it waits for a handler
-\* that does not finish, and without the drain timeout.
+\* that does not finish, once shutdown can finish its drain.
 DisconnectReturnsCaller == \A r \in Reqs : [](Started(r) /\ connDone => <>Returned(r))
+
+MissingReplyReturnsCaller == \A r \in AppCallers : [](Started(r) /\ connDone /\ ~respRead[r] => <>Returned(r))
 
 \* After a disconnect, handler contexts end in the end.
 ShutdownCompletes == [](connDone => <>inboundDone)

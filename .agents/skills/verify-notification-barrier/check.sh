@@ -178,6 +178,22 @@ B_drain=$(need_body "func (c *Connection) waitForNotificationDrain(")
 B_queue=$(need_body "func (c *Connection) queueRejection(")
 
 # Shape the model assumes. A change here needs a new model, not a flag.
+B_waitresp=$(need_body "func (c *Connection) waitForResponse(")
+[ "$(code_from "$B_waitresp" 'atDisconnect := func()' 6)" = 'atDisconnect := func() (responseEnvelope, error) {
+select {
+case resp := <-pr.ch:
+return resp, nil
+default:
+c.cleanupPending(idKey)' ] && [ "$(count "$B_waitresp" 'return atDisconnect()')" = 2 ] ||
+	drift "waitForResponse no longer checks for a buffered response on both disconnect paths"
+[ "$(code_from "$B_wait" 'disconnected := ' 4)" = 'disconnected := c.inboundCtx.Done()
+if stopAtPeerWait {
+disconnected = c.Done()
+}' ] || drift "waitNotifications selects its disconnect signal in a new way"
+[ "$(code_from "$B_wait" 'go func() {' 4)" = 'go func() {
+select {
+case <-ctx.Done():
+case <-disconnected:' ] || drift "waitNotifications wakes on different signals"
 [ "$(count "$B_new" "go c.receive()")" = 1 ] || drift "NewConnection must start receive() once"
 [ "$(count "$B_new" "go c.processNotifications()")" = 1 ] ||
 	drift "NewConnection must start one processNotifications() worker"
@@ -430,7 +446,7 @@ fi
 # loop_of BODY: the lines from the wait loop to the end of the function.
 loop_of() { sed -n "/for c.completedNotificationSeq < target/,\$p" <<<"$1"; }
 L_wait=$(loop_of "$B_wait")
-l_cdone=$(line_of "$L_wait" "case <-c.Done():")
+l_cdone=$(line_of "$L_wait" "case <-disconnected:")
 l_cctx=$(line_of "$L_wait" "case <-ctx.Done():")
 [ -n "$l_cctx" ] || drift "the waitNotifications loop no longer selects on ctx.Done()"
 if [ -n "$l_cdone" ] && [ "$l_cdone" -lt "$l_cctx" ]; then WaitChecksDisconnect=TRUE; else WaitChecksDisconnect=FALSE; fi

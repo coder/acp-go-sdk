@@ -95,5 +95,11 @@ func toReqErr(err error) *RequestError {
 	if errors.Is(err, context.Canceled) {
 		return NewRequestCancelled(map[string]any{"error": err.Error()})
 	}
+	// A handler may wrap a peer's error to add local context. Keep its
+	// code and data on the wire. A wrapper around a nil pointer still fails.
+	var re *RequestError
+	if errors.As(err, &re) && re != nil {
+		return re
+	}
 	return NewInternalError(map[string]any{"error": err.Error()})
 }

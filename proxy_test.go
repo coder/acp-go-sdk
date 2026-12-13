@@ -272,6 +272,24 @@ func TestUnstableProxySideConnection_RelaysErrorsUnchanged(t *testing.T) {
 	}
 }
 
+func TestUnstableProxySideConnection_RelaysWrappedPromptError(t *testing.T) {
+	p := newProxyPeer(t, func(c *UnstableProxySideConnection) UnstableProxyHandlers {
+		return UnstableProxyHandlers{FromClient: UnstableProxyFromClient{
+			Prompt: func(ctx context.Context, req PromptRequest) (PromptResponse, error) {
+				resp, err := c.Successor().Prompt(ctx, req)
+				if err != nil {
+					return PromptResponse{}, fmt.Errorf("prompt successor: %w", err)
+				}
+				return resp, nil
+			},
+		}}
+	})
+	p.send(`{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"s","prompt":[]}}`)
+	const rpcErr = `error:{"code":-32002,"message":"Resource not found","data":{"sessionId":"s","n":9007199254740993}}`
+	p.send(replyLine(p.next(), rpcErr))
+	wantAnswer(t, p.next(), "7", rpcErr)
+}
+
 func TestUnstableProxySideConnection_RejectsBadMessages(t *testing.T) {
 	tests := []struct {
 		name, in string

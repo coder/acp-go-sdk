@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -28,6 +29,20 @@ func TestToReqErr_DeadlineExceededMapsToInternalError(t *testing.T) {
 	}
 	if re.Code != -32603 {
 		t.Fatalf("expected code -32603, got %d", re.Code)
+	}
+}
+
+func TestToReqErr_WrappedRequestError(t *testing.T) {
+	want := NewAuthRequired(nil)
+	wrapped := fmt.Errorf("initialize: %w", want)
+	if got := toReqErr(wrapped); got != want {
+		t.Errorf("wrapped error = %v, want %v", got, want)
+	}
+	if got := toReqErr(errors.Join(wrapped, context.Canceled)); got == nil || got.Code != -32800 {
+		t.Errorf("with cancellation = %v, want -32800", got)
+	}
+	if got := toReqErr(fmt.Errorf("initialize: %w", (*RequestError)(nil))); got == nil || got.Code != -32603 {
+		t.Errorf("wrapped nil = %v, want -32603", got)
 	}
 }
 
